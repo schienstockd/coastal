@@ -131,6 +131,7 @@ class LearnedAffinityInference:
                  embedding_blur_sigma=1.5,
                  prob_blur_sigma=0.0,
                  seed_blur_sigma=0.0,
+                 outline_threshold=None,
                  max_iter=200,
                  min_component_size=20):
         """
@@ -196,6 +197,15 @@ class LearnedAffinityInference:
                 has a hard floor at the component count, and blurring `prob_blur_sigma` to fix that
                 rounds the boundary away. Cell-diameter-ish is a sensible start.
 
+            outline_threshold: trim each grown cell to pixels with prob above this [0.2–0.5].
+                None (default) = the outline is the `prob_threshold` mask, i.e. previous behaviour.
+                `prob_threshold` sets three things at once: where seeds may sit, what may be grown
+                into, and the outline. A tight outline needs a high cutoff, but then a dim cell
+                touching a bright one has no seed above it and the bright seed grows over both
+                (the merge step runs later and cannot undo it). Setting this keeps seeds and
+                growing at a low `prob_threshold` and draws the outline here. A cell the trim
+                splits into pieces keeps one label for all of them.
+
             embedding_blur_sigma: gaussian blur on embeddings [0.5–2.5]
                 Larger → smoother embeddings, more merging.
                 Smaller → respect fine embedding details. Default: 1.5
@@ -224,6 +234,7 @@ class LearnedAffinityInference:
         
         # Optional tuning (4)
         self.prob_threshold = prob_threshold
+        self.outline_threshold = outline_threshold
         self.embedding_blur_sigma = embedding_blur_sigma
         self.prob_blur_sigma = prob_blur_sigma
         self.max_iter = max_iter
@@ -367,7 +378,16 @@ class LearnedAffinityInference:
 
         instances = self._grow_regions_fast(emb_smoothed, seeds, binary, prob_map)
 
+        if self.outline_threshold is not None:
+            # After growing, so the low threshold's seeds have already kept touching cells apart.
+            # Before hole filling, so a membrane reporter's dim interior is filled back in.
+            instances = np.where(prob_map > self.outline_threshold, instances, 0)
+
         instances = self._fill_holes(instances)
+
+        if self.outline_threshold is not None:
+            # The trim leaves slivers; the growing step's own size filter has already run.
+            instances = self._remove_small_components(instances)
 
         if self.merge_max_distance > 0:
             instances = self._merge_split_instances(instances, emb_smoothed, prob_map)
@@ -860,6 +880,7 @@ class TwoPassSegmentationInference:
                  affinity_threshold_small=0.4,
                  embedding_blur_sigma_small=1.5,
                  seed_blur_sigma_small=0.0,
+                 outline_threshold=None,
                  merge_max_distance_small=1.5,
                  merge_affinity_threshold_small=0.60,
                  prob_weight_small=0.3,
@@ -881,6 +902,10 @@ class TwoPassSegmentationInference:
                 data: the large pass needs heavy seed blur to stop one cell fragmenting into
                 several, while the small pass is looking FOR small objects and must not have them
                 blurred together. 0.0 on both = previous behaviour.
+
+            outline_threshold: outline cutoff for both passes (see LearnedAffinityInference).
+                The rim trimmed off a pass-1 cell is below it, so pass 2's own trim leaves it
+                unlabelled. None = previous behaviour.
 
             min_component_size_small: size floor for pass 2 only (default: same as
                 `min_component_size`). Apoptotic bodies are legitimately far smaller than a cell,
@@ -913,6 +938,7 @@ class TwoPassSegmentationInference:
         self.model = model
         self.device = device
         self.prob_threshold = prob_threshold
+        self.outline_threshold = outline_threshold
 
         self.pass1 = LearnedAffinityInference(
             model=model,
@@ -929,6 +955,7 @@ class TwoPassSegmentationInference:
             merge_contact_brightness_threshold=merge_contact_brightness_threshold_large,
             min_boundary_pixels=min_boundary_pixels,
             seed_blur_sigma=seed_blur_sigma_large,
+            outline_threshold=outline_threshold,
         )
 
         self.pass2 = LearnedAffinityInference(
@@ -947,6 +974,7 @@ class TwoPassSegmentationInference:
             merge_contact_brightness_threshold=merge_contact_brightness_threshold_small,
             min_boundary_pixels=min_boundary_pixels,
             seed_blur_sigma=seed_blur_sigma_small,
+            outline_threshold=outline_threshold,
         )
 
     def predict_frame(self, frame, metrics_dict, return_provenance=False):
@@ -1057,6 +1085,11 @@ class TwoPassSegmentationInference:
         target = [self.pass1, self.pass2] if pass_num is None else [self.pass1 if pass_num == 1 else self.pass2]
         for engine in target:
             engine.update_params(**kwargs)
+        if pass_num is None:
+            # Shared settings the wrapper keeps a copy of (prob_threshold sets the pass-2 mask).
+            for key in ('prob_threshold', 'outline_threshold'):
+                if key in kwargs:
+                    setattr(self, key, kwargs[key])
 
 
 class Inference3D:

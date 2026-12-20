@@ -132,6 +132,18 @@ the prob map, then merges fragments. `TwoPassSegmentationInference` runs it twic
 
 `Inference3D` applies this per Z-slice and stitches via `utils.match_masks_3d`.
 
+### Seeds and outline: `prob_threshold` vs `outline_threshold`
+
+By default `prob_threshold` does three jobs at once: it decides where seeds may sit (on the
+`seed_blur_sigma` map), what may be grown into, and the final outline. A snug outline needs a high
+value, but a dim cell touching a bright one then has no seed above it, and the bright seed grows
+over both. The merge step runs after growing, so it can't undo that. `outline_threshold` (default
+`None` = previous behaviour) separates the jobs: seed and grow at a low `prob_threshold`, then trim
+each grown cell to `prob > outline_threshold` before hole filling. A cell the trim splits into
+pieces keeps one label. On intravital B cells (mem-TOM), seeding at 0.05 and trimming at 0.35 beat
+either threshold alone on all crops tested (schienstockd/coastal#38). Tests:
+`tests/test_outline_threshold.py`.
+
 ### Memory: the 4D path (`predict_temporal_volume`)
 
 `predict_temporal_volume(volume, ...)` is the entry point for a whole `[T,C,Z,Y,X]` movie, and on

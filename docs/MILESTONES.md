@@ -217,3 +217,16 @@ Set up `github.com/schienstockd/coastal` and the contribution standards:
   4.3% under-segmentation. This is the same "ratio over a subset" trap that produced the original
   bogus `BEST_PARAMS`, hit a third time in one session. Any segmentation metric used here must have
   a coverage term.
+
+## 2026-12-21 — Watershed boundaries + one z-joining rule
+
+- `LearnedAffinityInference(boundary_mode='watershed', boundary_sigma=1)`: keeps the grown extent,
+  splits touching cells along the image's dark valley (seeded watershed inside the grown area).
+  Default `'affinity'` unchanged. On a dense B-cell crop, cuts through bright cell 31% → 5% and
+  sliver pieces 76 → 1.75 per frame; the merge step then has little left to fix.
+- `utils.link_planes`: one joining rule for `match_masks_3d` and `_bridge_label_gaps`. Fixes
+  `match_masks_3d` taking the **first** partner over `stitch_threshold` instead of the best (a
+  behaviour change at every threshold), makes the gap bridge deterministic, and adds the opt-in
+  small-piece rule `stitch_cover` (+ `_max_frac`, `_max_area`) that joins cell end caps.
+- Evidence and prototype from the observer session that found these:
+  `docs/todo/SEG_BOUNDARIES_SESSION_SUMMARY.md`, `docs/todo/seg_boundaries_proto.py`.

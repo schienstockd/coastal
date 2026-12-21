@@ -132,6 +132,8 @@ class LearnedAffinityInference:
                  prob_blur_sigma=0.0,
                  seed_blur_sigma=0.0,
                  outline_threshold=None,
+                 boundary_mode='affinity',
+                 boundary_sigma=1.0,
                  max_iter=200,
                  min_component_size=20):
         """
@@ -206,6 +208,17 @@ class LearnedAffinityInference:
                 growing at a low `prob_threshold` and draws the outline here. A cell the trim
                 splits into pieces keeps one label for all of them.
 
+            boundary_mode: where two touching grown cells split. 'affinity' (default) = where the
+                embedding growth from their seeds meets, i.e. previous behaviour. 'watershed' =
+                keep the grown extent (WHAT is cell) but redraw the split along the image's dark
+                valley between them: a seeded watershed on the inverted, smoothed frame, inside
+                the grown area, from the same seeds. Neighbouring cells have near-identical
+                embeddings (median cosine 0.97 for pairs of different B cells), so the growth race
+                decides the 'affinity' split, not the image — it cuts straight through bright cells.
+                With 'watershed' the merge step has little left to fix; consider merge off.
+
+            boundary_sigma: gaussian sigma (px) on the frame for 'watershed' boundaries. Default 1.0.
+
             embedding_blur_sigma: gaussian blur on embeddings [0.5–2.5]
                 Larger → smoother embeddings, more merging.
                 Smaller → respect fine embedding details. Default: 1.5
@@ -235,6 +248,10 @@ class LearnedAffinityInference:
         # Optional tuning (4)
         self.prob_threshold = prob_threshold
         self.outline_threshold = outline_threshold
+        if boundary_mode not in ('affinity', 'watershed'):
+            raise ValueError(f"boundary_mode must be 'affinity' or 'watershed', not {boundary_mode!r}")
+        self.boundary_mode = boundary_mode
+        self.boundary_sigma = boundary_sigma
         self.embedding_blur_sigma = embedding_blur_sigma
         self.prob_blur_sigma = prob_blur_sigma
         self.max_iter = max_iter
@@ -377,6 +394,9 @@ class LearnedAffinityInference:
             emb_norm, sigma=(self.embedding_blur_sigma, self.embedding_blur_sigma, 0))
 
         instances = self._grow_regions_fast(emb_smoothed, seeds, binary, prob_map)
+
+        if self.boundary_mode == 'watershed':
+            instances = self._watershed_boundaries(instances, seeds, frame_norm)
 
         if self.outline_threshold is not None:
             # After growing, so the low threshold's seeds have already kept touching cells apart.
@@ -540,6 +560,25 @@ class LearnedAffinityInference:
                 break
 
         return instances.cpu().numpy().astype(np.int32)
+
+    def _watershed_boundaries(self, grown, seeds, frame):
+        """Redraw where touching grown regions split, along the image's valleys.
+
+        The grown extent is kept as it is; only the split between touching regions moves. Seeded
+        watershed (skimage) on the inverted, smoothed frame — bright cell body = basin, dark
+        junction = ridge — restricted to `grown > 0`, from the seeds the growth started from.
+        A watershed over the whole foreground mask instead was tried and rejected: an unseeded dim
+        cell is swallowed by its neighbour (missed cells 10% -> 20% on a dense crop).
+        Cost: ~4 ms per 320x320 plane.
+        """
+        from skimage.segmentation import watershed
+
+        mask = grown > 0
+        if not mask.any():
+            return grown
+        surface = -gaussian_filter(frame.astype(np.float32), self.boundary_sigma)
+        out = watershed(surface, markers=np.where(mask, seeds, 0), mask=mask)
+        return self._remove_small_components(out.astype(grown.dtype))
 
     def _fill_holes(self, instances):
         """Fill holes in instance labels (donut-shaped regions become solid).
@@ -881,6 +920,8 @@ class TwoPassSegmentationInference:
                  embedding_blur_sigma_small=1.5,
                  seed_blur_sigma_small=0.0,
                  outline_threshold=None,
+                 boundary_mode='affinity',
+                 boundary_sigma=1.0,
                  merge_max_distance_small=1.5,
                  merge_affinity_threshold_small=0.60,
                  prob_weight_small=0.3,
@@ -906,6 +947,9 @@ class TwoPassSegmentationInference:
             outline_threshold: outline cutoff for both passes (see LearnedAffinityInference).
                 The rim trimmed off a pass-1 cell is below it, so pass 2's own trim leaves it
                 unlabelled. None = previous behaviour.
+
+            boundary_mode / boundary_sigma: how touching cells are split, for both passes (see
+                LearnedAffinityInference). 'affinity' = previous behaviour.
 
             min_component_size_small: size floor for pass 2 only (default: same as
                 `min_component_size`). Apoptotic bodies are legitimately far smaller than a cell,
@@ -956,6 +1000,8 @@ class TwoPassSegmentationInference:
             min_boundary_pixels=min_boundary_pixels,
             seed_blur_sigma=seed_blur_sigma_large,
             outline_threshold=outline_threshold,
+            boundary_mode=boundary_mode,
+            boundary_sigma=boundary_sigma,
         )
 
         self.pass2 = LearnedAffinityInference(
@@ -975,6 +1021,8 @@ class TwoPassSegmentationInference:
             min_boundary_pixels=min_boundary_pixels,
             seed_blur_sigma=seed_blur_sigma_small,
             outline_threshold=outline_threshold,
+            boundary_mode=boundary_mode,
+            boundary_sigma=boundary_sigma,
         )
 
     def predict_frame(self, frame, metrics_dict, return_provenance=False):
@@ -1114,7 +1162,8 @@ class Inference3D:
         self.device = device
         self.inferencer_2d = LearnedAffinityInference(model, device=device, **inference_kwargs)
 
-    def predict_stack(self, stack, metrics_stack, stitch_threshold=0.0):
+    def predict_stack(self, stack, metrics_stack, stitch_threshold=0.0, stitch_cover=0.0,
+                      stitch_cover_max_area=None):
         """
         Segment 3D stack and match labels across Z.
 
@@ -1122,6 +1171,8 @@ class Inference3D:
             stack: [Z, H, W] image stack
             metrics_stack: list of Z dicts (one per slice), computed per-stack
             stitch_threshold: minimum IOU for label matching (default 0.0)
+            stitch_cover / stitch_cover_max_area: small-piece joining rule (0 = off; see
+                utils.match_masks_3d)
 
         Returns:
             instances_3d: [Z, H, W] matched instance labels
@@ -1147,7 +1198,9 @@ class Inference3D:
             print(f"  Slice {z}: {len(props)} cells")
 
         print(f"Matching labels across Z dimension...")
-        masks_2d_matched = match_masks_3d(masks_2d, stitch_threshold=stitch_threshold)
+        masks_2d_matched = match_masks_3d(masks_2d, stitch_threshold=stitch_threshold,
+                                          stitch_cover=stitch_cover,
+                                          stitch_cover_max_area=stitch_cover_max_area)
 
         instances_3d = np.stack(masks_2d_matched, axis=0)
 
@@ -1168,6 +1221,8 @@ class Inference3D:
         stitch_threshold=0.0,
         gap_tolerance=1,
         gap_iou_threshold=0.3,
+        stitch_cover=0.0,
+        stitch_cover_max_area=None,
         temporal_scales=[1, 2, 4],
         cumulative_window=2,
         n_workers=4,
@@ -1202,6 +1257,8 @@ class Inference3D:
             stitch_threshold:  min IOU for label matching across Z (default 0.0)
             gap_tolerance:     bridge chains broken by up to this many bad slices (default 1)
             gap_iou_threshold: min IOU to accept a gap bridge (default 0.3)
+            stitch_cover / stitch_cover_max_area: small-piece joining rule (0 = off; see
+                utils.match_masks_3d)
             temporal_scales:   Farneback multi-scale parameters
             cumulative_window: cumulative displacement window
             n_workers:         z-slices segmented concurrently (memory multiplier)
@@ -1267,6 +1324,8 @@ class Inference3D:
                 stitch_threshold=stitch_threshold,
                 gap_tolerance=gap_tolerance,
                 gap_iou_threshold=gap_iou_threshold,
+                stitch_cover=stitch_cover,
+                stitch_cover_max_area=stitch_cover_max_area,
             )
             return t
 
@@ -1280,7 +1339,7 @@ class Inference3D:
 
         return instances_4d, results_per_z
 
-    def predict_movies(self, movies, movies_metrics, stitch_threshold=0.0):
+    def predict_movies(self, movies, movies_metrics, stitch_threshold=0.0, **stitch_options):
         """
         Segment multiple 3D stacks.
 
@@ -1288,6 +1347,7 @@ class Inference3D:
             movies: list of [Z, H, W] stacks
             movies_metrics: list of lists (metrics per-stack)
             stitch_threshold: minimum IOU for matching
+            **stitch_options: stitch_cover / stitch_cover_max_area, passed to predict_stack
 
         Returns:
             results_all: list of (instances_3d, results_list) tuples
@@ -1299,7 +1359,8 @@ class Inference3D:
             print(f"Movie {movie_idx}")
             print(f"{'='*80}")
 
-            instances_3d, results = self.predict_stack(stack, metrics_stack, stitch_threshold)
+            instances_3d, results = self.predict_stack(stack, metrics_stack, stitch_threshold,
+                                                 **stitch_options)
             results_all.append((instances_3d, results))
 
         return results_all

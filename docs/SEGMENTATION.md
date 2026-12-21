@@ -144,6 +144,26 @@ pieces keeps one label. On intravital B cells (mem-TOM), seeding at 0.05 and tri
 either threshold alone on all crops tested (schienstockd/coastal#38). Tests:
 `tests/test_outline_threshold.py`.
 
+### Where touching cells split: `boundary_mode`
+
+Growth is a race between seeds over the embedding. Neighbouring cells have near-identical
+embeddings (median cosine 0.97 between two *different* B cells), so where two grown regions meet is
+set by the race, not the image: the split is often a straight line through a bright cell while the
+dark junction next to it stays uncut. `boundary_mode='watershed'` keeps the grown extent (what is
+cell) and redraws only the split: a seeded watershed (skimage) on the inverted frame, smoothed by
+`boundary_sigma` px (default 1), restricted to the grown area, from the same seeds. Default
+`'affinity'` = previous behaviour. Passed to both passes by `TwoPassSegmentationInference`.
+
+On a dense intravital B-cell crop (mem-TOM, 320² × 40 frames) it moved the median boundary
+brightness (÷ the dimmer cell's 75th percentile) from 0.78 to 0.61, cuts through bright cell (> 0.9)
+from 31% to 5%, and small pieces of one cell handed to its neighbour from 76 to 1.75 per frame.
+With it, the merge step (`merge_max_distance`) has little left to fix and joins two different cells
+more often than it rejoins one; run merge off. A watershed over the whole foreground mask
+instead of inside the grown area was rejected: an unseeded dim cell is swallowed (missed cells
+10% → 20%). Cost ~4 ms per 320² plane. Evidence and the open checks (only one crop so far):
+[`todo/SEG_BOUNDARIES_SESSION_SUMMARY.md`](todo/SEG_BOUNDARIES_SESSION_SUMMARY.md) §2–4, §7. Tests:
+`tests/test_boundary_mode.py`.
+
 ### Memory: the 4D path (`predict_temporal_volume`)
 
 `predict_temporal_volume(volume, ...)` is the entry point for a whole `[T,C,Z,Y,X]` movie, and on
@@ -235,9 +255,29 @@ TwoPassSegmentationInference(
 
 ## 6. 3D label stitching (`utils.py`)
 
-`match_masks_3d(masks_3d, stitch_threshold, gap_tolerance=1, gap_iou_threshold=0.3)` — matches
-labels across Z by sparse IOU overlap, then bridges chains broken by ≤ `gap_tolerance` bad slices
-(`_bridge_label_gaps`). `intersection_over_union` builds the sparse overlap matrix;
+`match_masks_3d(masks_3d, stitch_threshold, gap_tolerance=1, gap_iou_threshold=0.3, stitch_cover=0,
+stitch_cover_max_frac=1/3, stitch_cover_max_area=None)` — joins each slice to the one below with
+`link_planes`, then bridges chains broken by ≤ `gap_tolerance` bad slices (`_bridge_label_gaps`).
+
+**`link_planes` is the one joining rule** (both passes score pairs with `_overlap_pairs`, sparse):
+
+1. **Best IoU, one-to-one** (cellpose `stitch3D`): IoU > `stitch_threshold`; each object below
+   keeps its best partner, each object above takes its best remaining one, ties to the lowest
+   label. Until 2026-12 this took the **first** partner over the threshold, not the best — at the
+   default 0.0, the first object that touched at all — despite the docstring saying "optimal".
+2. **Small-piece rule** (`stitch_cover` > 0, off by default). IoU cannot join a cell's end cap to
+   the next slice (a 10 µm² cap inside a 100 µm² section has IoU 0.1); coverage of the smaller
+   object can. Only objects step 1 left unmatched; the piece must be ≤ `stitch_cover_max_frac` of
+   the other's area and ≤ `stitch_cover_max_area` px — set the cap: without it, mid-sized pieces
+   next to oversized (multi-cell) objects stacked separate columns. Downward, several pieces may
+   join one object. Upward, a section takes a small piece's label only if that piece is the first
+   slice of its chain (a cap), else two stacked cells chain through a small piece between them.
+   On a dense B-cell crop (0.5 / 1/3 / 25 µm²): single-slice objects 22 → 8.5 per frame, ~14 of 16
+   new links right by eye. Trade-off: a real bleb directly above or below a cell is absorbed —
+   detect blebs in-plane. Evidence: [`todo/SEG_BOUNDARIES_SESSION_SUMMARY.md`](todo/SEG_BOUNDARIES_SESSION_SUMMARY.md) §5.
+
+The gap bridge claims best IoU first; it used to iterate a `set`, so a contested claim depended on
+hashing order. Tests: `tests/test_link_planes.py`. `intersection_over_union` builds the sparse overlap matrix;
 `filter_small_cells(instances_4d, min_voxels)` drops sub-threshold labels per timepoint.
 
 One label is one object. A plane with no overlap to the one above (including after an empty plane)

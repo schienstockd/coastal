@@ -70,6 +70,10 @@ what landed lives in `docs/MILESTONES.md` (and git history once this is a repo).
 
 ### Segmentation
 - [ ] Reduce Y-cell splitting without over-merging (current mitigation: merge threshold > 0.90).
+- [ ] **`boundary_mode='watershed'` and `stitch_cover` are measured on one dense crop only.**
+      Re-check on the other four B-cell crops (watershed + merge off, then the small-piece rule;
+      reference-free metrics + by eye) before any default flips. Also open: oversized (multi-cell)
+      3D objects, which limit any z-linking. See `todo/SEG_BOUNDARIES_SESSION_SUMMARY.md` §7.
 - [ ] **`compute_cumulative_displacement` re-runs Farneback that `compute_multi_scale_optical_flow`
       already computed.** For each center frame it calls `calc_flow_farneback_between_frames` over
       its whole window, so at `cumulative_window=2` it does ~2T consecutive-frame flows while
